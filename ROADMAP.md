@@ -124,6 +124,30 @@
 - Test suite run inside the environment
 - Auto-login user per environment
 
+## Version 0.3: lead and spaces
+
+### Shipped
+- `space new <name>`: a space from the skeleton in `space/`, git repo, first commit
+- `space new <name> --from <git url>`: an existing space repo set up on this host, its own files never overwritten
+- `space sync`: the repos in `space.toml` cloned or fetched into `~/repos`, settings refreshed
+- `space list`: spaces and whether a lead runs for each
+- Basic Memory registered per space, its server limited to that one project, at project scope
+- Space settings: the devkit allow rules, the same for `devkit -C ~/repos/<repo>`, the repos readable
+- `lead/RULES.md`: the lead's rules, imported by every space's CLAUDE.md
+- `keeping-the-brain` skill: decisions, journal, inbox and area notes, and when to commit
+- `lead serve`: one interactive run for the prompts, then a user systemd unit or an `@reboot` crontab loop
+- `lead status`, `lead stop`
+- `host create | ssh | status`: `devkit-host` for when the devkit machine is not always on
+- Host with its own GitHub key; only the Proxmox and Claude tokens copied to it
+- Nothing from a space reaches an environment: the brain skill stays out of `~/.claude` and out of the mirror
+
+### 0.3, still open
+- Board: one page with every space, lead, environment and worker
+- Worker logs as stream-json, so progress shows mid-task
+- `list --json` with owner, size and age
+- Inbox intake from webhooks and email
+- Routines: scheduled lead tasks
+
 ## Later
 
 ### Lifecycle

@@ -99,6 +99,44 @@ If a step fails, the half-made environment is removed.
 - A server can depend on a running container (one that reads a token from the backend, for example). It fails the check until that container is started; run `devkit check <name>` again afterwards.
 - "Connected" means the server started, not that every tool in it works.
 
+## Lead and spaces
+
+A **lead** is a persistent Claude Code session for one project that you chat with from claude.ai/code or the Claude app. It runs in a **space**: a private git repo of Markdown notes (the brain) plus `space.toml`. It records decisions and hands code work to environments with the commands above.
+
+```bash
+devkit host create                  # only when this machine is not always on; see below
+devkit space new acme               # ~/spaces/acme from the skeleton, git init, Basic Memory registered
+devkit space new acme --from <git url>   # an existing space repo, e.g. on a new host
+devkit space sync acme              # clone or fetch the repos in space.toml into ~/repos
+devkit space list                   # spaces, and whether a lead runs for each
+devkit lead serve acme              # run once in this terminal for the prompts, then as a service
+devkit lead status [acme]           # state and last log lines
+devkit lead stop acme               # stop it and keep it from starting again
+```
+
+- **Where it runs.** On the machine that already runs devkit, when that machine is always on: one machine driving devkit means one create lock, and the lead shares its config, keys and limits. Only when that machine sleeps (a laptop) make `devkit-host` with `devkit host create` and move any automation that creates environments there too. The host has no `env-` prefix, so the environment cap and `destroy --all` never see it. Its size is 2048 MB and 2 cores, or `[host] memory_mb` and `cores` in the server config, or `--memory` and `--cores`.
+- **What `host create` copies.** devkit itself (to `~/devkit`), the server config with its paths pointing at the host's own files, the environment SSH key and shared host key, and from the secrets file only the Proxmox and Claude token lines. It installs Basic Memory and runs `devkit setup`, then prints what is left: add the host's GitHub key, `devkit host ssh`, `claude auth login`, `devkit space new`, `devkit lead serve`.
+- **GitHub from the host.** The host makes its own key, `~/.ssh/github_ed25519`, and its config names it as `[ssh] github_key`. Add its public key to GitHub (an account SSH key, or a deploy key per repo). Environments still borrow it through agent forwarding; it is never copied into one.
+- **Login.** Remote Control needs the full claude.ai login (`claude auth login`). The setup token environments use cannot open it.
+- **A space** holds `CLAUDE.md` (it imports `~/devkit/lead/RULES.md`, then sections for the project), `space.toml`, and `areas/`, `decisions/`, `product/`, `journal/`, `inbox/`. While `CLAUDE.md` is blank the lead interviews you and fills it in. `space new` writes `.mcp.json` (Basic Memory, limited to this space's project), `.claude/settings.json` (the devkit rules, the same rules for `devkit -C ~/repos/<repo>`, the repos as additional directories) and links the `keeping-the-brain` and `delegating-to-devkit-workers` skills into `.claude/skills`. With `--from` it never overwrites the space's own files; it adds what is missing and merges the settings.
+- **Workers never see a space.** Everything a space adds lives in the space folder at project scope. `keeping-the-brain` is not linked into `~/.claude/skills` and is left out of the mirror, so environments get no Basic Memory server, no brain skill and no space files.
+- **Repos.** List them in `space.toml` as `repos = [{ name = "app", url = "git@github.com:owner/app.git" }]` and run `space sync`. Each needs its `.devkit.toml` committed, and its settings file (`[settings] source`) copied into `~/repos/<repo>` by hand, before the lead can create environments for it.
+
+### How `lead serve` keeps it running
+
+- It first runs `claude remote-control --spawn same-dir --permission-mode default` in the space folder, in your terminal, so you answer the one-time prompts: trust this folder, enable Remote Control, allow the import of `RULES.md`. Once the session link appears, devkit stops that run and prints the link.
+- `same-dir`, so every chat writes to the same brain. The default pre-created session is kept: the next start brings your open chats back.
+- `--permission-mode default`: the lead has the space's allow rules and nothing more. Everything else, including `destroy` and `ship`, asks, and Remote Control shows the question in the app.
+- Then, where the user's systemd manager can linger (already on, or `sudo` without a password): a user unit `devkit-lead@<space>.service` with `Restart=always`. Otherwise, with no root: an `@reboot` crontab entry running the server in a restart loop, with its PATH set inline, logging to `~/.cache/devkit/lead-<space>.log`. devkit never asks for root.
+- The server runs inside `script`, which gives it a terminal under systemd and cron. It restarts after any exit, because server mode also exits after about 10 minutes offline and the exit code of that is not documented. `lead stop` stops it either way.
+- Restart the lead after `space sync` adds a repo: `devkit lead serve acme` again restarts an installed lead.
+
+### Basic Memory
+
+- Installed with `uv tool install --python 3.12 "basic-memory[semantic]"` (`host create` does it). It needs Python 3.12 or newer; `--python 3.12` makes uv download one for it, since Debian 12 ships 3.11. Checked against version 1.0: `basic-memory project add <name> <path>` registers the folder, and `basic-memory mcp --project <name>` limits the server to it.
+- Semantic search is on by default in 1.0; `BASIC_MEMORY_SEMANTIC_SEARCH_ENABLED=true` in the space settings turns it on for older versions.
+- Basic Memory adds a `permalink` to the frontmatter of every note it indexes. The skeleton's notes already have theirs, so a new space stays clean. Notes written later get one on the next index; commit it with the note.
+
 ## Setup
 
 ### Before you start
@@ -133,7 +171,7 @@ Run it yourself, in a terminal. It installs what it can and tells you what is le
 | It checks | And, when missing |
 |---|---|
 | the `devkit` command on your PATH | links it |
-| the two skills in `~/.claude/skills` | links them |
+| the devkit skills in `~/.claude/skills` (not `keeping-the-brain`, which only spaces link) | links them |
 | Claude Code permission to run devkit, per project | adds allow rules to the project's `.claude/settings.json`; review and commit that file |
 | the server config | writes a blank one for you to fill in |
 | the SSH keys, the secrets file, the Claude token | says which is missing |
@@ -200,6 +238,10 @@ remote_control = false              # default; only useful once an environment h
 [worker]
 claude_args = ["--permission-mode", "auto"]   # default flags for `devkit task` workers
 timeout_seconds = 3600                         # a worker is stopped after this long
+
+[host]                              # optional; size of devkit-host, made by `devkit host create`
+memory_mb = 2048
+cores = 2
 
 [network]                           # optional; without it environments use DHCP
 address = "192.168.1.{vmid}/24"     # container 104 gets 192.168.1.104
