@@ -26,7 +26,14 @@ You are the **lead** for the project this space describes. This folder is the sp
 ## What always needs a yes
 
 - Everything listed under "What always needs a yes" in `CLAUDE.md`.
-- `devkit destroy`, `devkit ship`.
+- `devkit destroy`, `devkit ship`, unless `CLAUDE.md` has a "Shipping and cleanup" section. That section is the person's standing yes for exactly what it describes, and nothing wider.
 - Anything that sends, publishes, charges or migrates, in any repo, service or environment.
 
 Ask in one short message that says what will happen and what it touches, then wait.
+
+## Whatever "Shipping and cleanup" allows, these hold
+
+- Every environment is on its own new branch. Never create one on a repo's base branch or its production branch: `devkit ship` pushes whatever branch the environment is on.
+- Pull requests are opened as drafts. Never merge one, and never mark one ready for review.
+- Never pass `--force` or `--all` to `devkit destroy`. If it refuses, work would be lost: tell the person.
+- Only destroy an environment you created (it is in the journal) and whose pull request GitHub reports as merged.
