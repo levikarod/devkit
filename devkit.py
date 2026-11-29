@@ -2,10 +2,13 @@
 import argparse
 import contextlib
 import fcntl
+import getpass
 import json
 import os
 import re
 import shlex
+import shutil
+import signal
 import ssl
 import subprocess
 import sys
@@ -302,6 +305,14 @@ def running_names(environments):
 def limit_reached(environments, limit):
     names = running_names(environments)
     return names if len(names) >= limit else None
+
+
+SPACE_ONLY_SKILLS = ('keeping-the-brain',)
+
+
+def mirror_pack_command(home, items):
+    excluded = [f'--exclude=skills/{skill}' for skill in SPACE_ONLY_SKILLS]
+    return ['tar', '-C', str(home), *excluded, '-chf', '-', *items]
 
 
 def ship_script(workdir, message, author_name, author_email):
@@ -1070,7 +1081,7 @@ git log --oneline -1
         items = [item for item in MIRRORED if (CLAUDE_HOME / item).exists()]
         if items:
             pack = subprocess.Popen(
-                ['tar', '-C', str(CLAUDE_HOME), '-chf', '-', *items],
+                mirror_pack_command(CLAUDE_HOME, items),
                 stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
             )
             unpack = subprocess.run(
@@ -1671,7 +1682,7 @@ class Setup:
 
     def skills(self):
         for skill in sorted((REPO_ROOT / 'skills').iterdir()):
-            if skill.is_dir():
+            if skill.is_dir() and skill.name not in SPACE_ONLY_SKILLS:
                 self.link(f'skill {skill.name}', CLAUDE_HOME / 'skills' / skill.name, skill)
 
     def permissions(self):
@@ -1794,6 +1805,751 @@ class Setup:
             self.ok('template', name)
 
 
+SPACES_ROOT = Path(os.environ.get('DEVKIT_SPACES', '~/spaces')).expanduser()
+REPOS_ROOT = Path(os.environ.get('DEVKIT_REPOS', '~/repos')).expanduser()
+SKELETON_DIR = REPO_ROOT / 'space'
+SPACE_FILE = 'space.toml'
+SPACE_SKILLS = ('keeping-the-brain', 'delegating-to-devkit-workers')
+MEMORY_SERVER = 'basic-memory'
+MEMORY_PACKAGE = 'basic-memory[semantic]'
+MEMORY_INSTALL = f'uv tool install --python 3.12 "{MEMORY_PACKAGE}"'
+REPO_NAME = re.compile(r'^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$')
+LEAD_PREFIX = 'devkit-lead@'
+LEAD_PERMISSION_MODE = 'default'
+LEAD_RESTART_SECONDS = 10
+LEAD_UNIT_DIR = Path('~/.config/systemd/user').expanduser()
+LEAD_LOG_DIR = Path('~/.cache/devkit').expanduser()
+SESSION_URL = re.compile(r'https://claude\.ai/code[^\s"\'<>)\]]*')
+TERMINAL_CODES = re.compile(r'\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[()][0-9A-Za-z]|\x1b[=>78]|\r')
+HOST_NAME = 'devkit-host'
+HOST_DEFAULTS = {'memory_mb': 2048, 'cores': 2}
+HOST_PATHS = {
+    'config': '~/.config/devkit/config.toml',
+    'secrets': '~/.config/devkit/secrets.env',
+    'key': '~/.ssh/devkit_ed25519',
+    'github_key': '~/.ssh/github_ed25519',
+    'host_key': '~/.config/devkit/host_ed25519',
+    'authorize': '~/.ssh/authorized_keys',
+}
+HOST_PATH_ENV = 'export PATH="$HOME/.local/bin:/usr/local/bin:$PATH"'
+
+
+def devkit_reference(home=None):
+    home = Path(home or Path.home())
+    return '~/devkit' if REPO_ROOT == home / 'devkit' else str(REPO_ROOT)
+
+
+def render_skeleton(skeleton, name, devkit='~/devkit'):
+    files = {}
+    for path in sorted(skeleton.rglob('*')):
+        if path.is_file():
+            text = path.read_text().replace('{name}', name)
+            files[str(path.relative_to(skeleton))] = text.replace('@~/devkit/', f'@{devkit}/')
+    return files
+
+
+def space_folder(argument):
+    if '/' in argument or argument.startswith(('.', '~')):
+        return Path(argument).expanduser().resolve()
+    return SPACES_ROOT / validate_name(argument)
+
+
+def space_repos(config):
+    repos = config.get('repos', [])
+    if not isinstance(repos, list):
+        raise DevkitError(f'{SPACE_FILE}: repos must be a list like [{{ name = "app", url = "git@..." }}]')
+    seen = set()
+    for repo in repos:
+        if not isinstance(repo, dict) or not repo.get('name') or not repo.get('url'):
+            raise DevkitError(f'{SPACE_FILE}: every repo needs a name and a url: {repo}')
+        if not REPO_NAME.match(repo['name']) or repo['name'] in seen:
+            raise DevkitError(f"{SPACE_FILE}: repo name '{repo['name']}' is not a unique folder name")
+        seen.add(repo['name'])
+    return [{'name': repo['name'], 'url': repo['url']} for repo in repos]
+
+
+def display_path(path, home):
+    path, home = Path(path), Path(home)
+    return '~/' + str(path.relative_to(home)) if path.is_relative_to(home) else str(path)
+
+
+def lead_permission_rules(repos, repos_root, home):
+    rules = permission_rules()
+    for repo in repos:
+        folder = Path(repos_root) / repo['name']
+        for form in dict.fromkeys((display_path(folder, home), str(folder))):
+            rules.extend(f'Bash(devkit -C {form} {command}:*)' for command in PERMITTED_COMMANDS)
+    return rules
+
+
+def space_settings(existing, repos, repos_root, home):
+    settings = json.loads(json.dumps(existing or {}))
+    add_permission_rules(settings, lead_permission_rules(repos, repos_root, home))
+    settings['permissions']['additionalDirectories'] = [str(Path(repos_root) / repo['name']) for repo in repos]
+    settings.setdefault('env', {})['BASIC_MEMORY_SEMANTIC_SEARCH_ENABLED'] = 'true'
+    servers = settings.setdefault('enabledMcpjsonServers', [])
+    if MEMORY_SERVER not in servers:
+        servers.append(MEMORY_SERVER)
+    return settings
+
+
+def memory_server_config(name):
+    return {'mcpServers': {MEMORY_SERVER: {'command': MEMORY_SERVER, 'args': ['mcp', '--project', name]}}}
+
+
+def git_ssh_command(key):
+    return f'ssh -i {shlex.quote(str(key))} -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new'
+
+
+def lead_command(claude, name):
+    return [
+        claude, 'remote-control', '--spawn', 'same-dir', '--permission-mode', LEAD_PERMISSION_MODE,
+        '--remote-control-session-name-prefix', name,
+    ]
+
+
+def in_terminal(argv, log='/dev/null'):
+    return ['script', '-qfec', shlex.join(argv), log]
+
+
+def lead_path(home):
+    return f'{home}/.local/bin:/usr/local/bin:/usr/bin:/bin'
+
+
+def lead_unit(name, folder, argv, path, script='/usr/bin/script'):
+    command = shlex.join([script, *in_terminal(argv)[1:]]).replace('%', '%%').replace('$', '$$')
+    return f'''[Unit]
+Description=devkit lead for space {name}
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory={folder}
+Environment=PATH={path}
+ExecStart={command}
+Restart=always
+RestartSec={LEAD_RESTART_SECONDS}
+
+[Install]
+WantedBy=default.target
+'''
+
+
+def lead_loop(folder, argv, path):
+    return (
+        f'cd {shlex.quote(str(folder))} || exit 1; export PATH={shlex.quote(path)}; '
+        f'while true; do {shlex.join(in_terminal(argv))}; sleep {LEAD_RESTART_SECONDS}; done'
+    )
+
+
+def lead_marker(name):
+    return LEAD_PREFIX + name
+
+
+def cron_line(name, folder, argv, path, log):
+    return (
+        f'@reboot setsid bash -c {shlex.quote(lead_loop(folder, argv, path))} {lead_marker(name)} '
+        f'>> {shlex.quote(str(log))} 2>&1'
+    )
+
+
+def without_cron_line(crontab, name):
+    tag = f' {lead_marker(name)} >>'
+    return ''.join(line + '\n' for line in crontab.splitlines() if tag not in line)
+
+
+def with_cron_line(crontab, name, line):
+    return without_cron_line(crontab, name) + line + '\n'
+
+
+def has_cron_line(crontab, name):
+    return without_cron_line(crontab, name) != ''.join(line + '\n' for line in crontab.splitlines())
+
+
+def plain_text(text):
+    return TERMINAL_CODES.sub('', text)
+
+
+def find_session_url(text):
+    found = SESSION_URL.findall(plain_text(text))
+    specific = [url.rstrip('.,;:') for url in found if len(url.rstrip('/.,;:')) > len('https://claude.ai/code')]
+    return specific[-1] if specific else None
+
+
+def last_lines(text, count=5):
+    lines = [line.rstrip() for line in plain_text(text).splitlines() if line.strip()]
+    return lines[-count:]
+
+
+def set_toml_value(text, section, key, value):
+    lines = text.splitlines()
+    rendered = f'{key} = {json.dumps(value)}'
+    header = re.compile(r'^\s*\[\s*' + re.escape(section) + r'\s*\]\s*(#.*)?$')
+    start = next((index for index, line in enumerate(lines) if header.match(line)), None)
+    if start is None:
+        return '\n'.join(lines + ['', f'[{section}]', rendered]) + '\n'
+    end = next((index for index in range(start + 1, len(lines)) if lines[index].lstrip().startswith('[')), len(lines))
+    assignment = re.compile(r'^\s*' + re.escape(key) + r'\s*=')
+    for index in range(start + 1, end):
+        if assignment.match(lines[index]):
+            lines[index] = rendered
+            return '\n'.join(lines) + '\n'
+    last = max((index for index in range(start, end) if lines[index].strip()), default=start)
+    lines.insert(last + 1, rendered)
+    return '\n'.join(lines) + '\n'
+
+
+def host_server_config(text, server):
+    ssh = server.get('ssh', {})
+    text = set_toml_value(text, 'ssh', 'key', HOST_PATHS['key'])
+    text = set_toml_value(text, 'ssh', 'github_key', HOST_PATHS['github_key'])
+    if ssh.get('host_key'):
+        text = set_toml_value(text, 'ssh', 'host_key', HOST_PATHS['host_key'])
+    if ssh.get('authorize'):
+        text = set_toml_value(text, 'ssh', 'authorize', HOST_PATHS['authorize'])
+    return set_toml_value(text, 'secrets', 'file', HOST_PATHS['secrets'])
+
+
+def host_secrets(text, keys):
+    kept, copied = [], []
+    for line in text.splitlines():
+        match = ENV_LINE.match(line)
+        if match and match.group(1) in keys and match.group(1) not in copied:
+            kept.append(line)
+            copied.append(match.group(1))
+    return ''.join(line + '\n' for line in kept), copied
+
+
+def host_size(server, memory_mb=None, cores=None):
+    settings = {**HOST_DEFAULTS, **server.get('host', {})}
+    return {'memory': int(memory_mb or settings['memory_mb']), 'cores': int(cores or settings['cores'])}
+
+
+def write_file(path, text):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text)
+
+
+class Spaces:
+
+    def new(self, name, folder=None, source=None):
+        validate_name(name)
+        folder = Path(folder).expanduser().resolve() if folder else SPACES_ROOT / name
+        if folder.exists() and (not folder.is_dir() or any(folder.iterdir())):
+            raise DevkitError(f'{folder} exists and is not empty')
+        if source:
+            step(f'cloning {source} into {folder}')
+            self._git(['clone', '-q', source, str(folder)])
+            if not (folder / SPACE_FILE).is_file():
+                shutil.rmtree(folder)
+                raise DevkitError(f'{source} has no {SPACE_FILE} at its top; it is not a space')
+            named = load_toml(folder / SPACE_FILE).get('name')
+            if named != name:
+                shutil.rmtree(folder)
+                raise DevkitError(f"{source} names its space '{named}' in {SPACE_FILE}; use that name")
+        else:
+            step(f'copying the skeleton into {folder}')
+            for relative, text in render_skeleton(SKELETON_DIR, name, devkit_reference()).items():
+                write_file(folder / relative, text)
+        self._register(folder, name)
+        if not source:
+            self._git(['init', '-q'], folder)
+            self._git(['add', '-A'], folder)
+            self._git([*self._identity(folder), 'commit', '-q', '-m', f'space: start {name}'], folder)
+            step('first commit made')
+        print(f'\nspace {name} ready in {folder}')
+        if source:
+            print('  generated files that were missing; review `git status` there and commit what belongs')
+        print(f'  repos    list them in {SPACE_FILE}, then: devkit space sync {name}')
+        print(f'  lead     devkit lead serve {name}')
+        return 0
+
+    def sync(self, argument):
+        folder = self._folder(argument)
+        name = self._name(folder)
+        key = self._github_key()
+        for repo in space_repos(load_toml(folder / SPACE_FILE)):
+            target = REPOS_ROOT / repo['name']
+            if (target / '.git').is_dir():
+                step(f"fetching {repo['name']} in {target}")
+                self._git(['-C', str(target), 'fetch', '-q', '--all', '--prune'], ssh_key=key)
+            else:
+                step(f"cloning {repo['name']} into {target}")
+                target.parent.mkdir(parents=True, exist_ok=True)
+                self._git(['clone', '-q', repo['url'], str(target)], ssh_key=key)
+                if key:
+                    self._git(['-C', str(target), 'config', 'core.sshCommand', git_ssh_command(key)])
+            if not (target / PROJECT_CONFIG_NAME).is_file():
+                step(f"  {repo['name']} has no {PROJECT_CONFIG_NAME}: the lead cannot create environments for it yet")
+        self._register(folder, name)
+        print(f'\nspace {name} synced; restart its lead to pick up new repos: devkit lead serve {name}')
+        return 0
+
+    def list(self):
+        spaces = sorted(path.parent for path in SPACES_ROOT.glob(f'*/{SPACE_FILE}')) if SPACES_ROOT.is_dir() else []
+        if not spaces:
+            print(f'no spaces in {SPACES_ROOT}; make one with: devkit space new <name>')
+            return 0
+        lead = Lead()
+        rows = [('SPACE', 'FOLDER', 'LEAD')]
+        for folder in spaces:
+            name = self._name(folder)
+            rows.append((name, display_path(folder, Path.home()), lead.state(name)))
+        widths = [max(len(row[i]) for row in rows) for i in range(3)]
+        for row in rows:
+            print('  '.join(cell.ljust(width) for cell, width in zip(row, widths)).rstrip())
+        return 0
+
+    def _folder(self, argument):
+        folder = space_folder(argument)
+        if not (folder / SPACE_FILE).is_file():
+            raise DevkitError(f'no space at {folder} (no {SPACE_FILE}); make one with: devkit space new <name>')
+        return folder
+
+    def _name(self, folder):
+        return validate_name(str(load_toml(folder / SPACE_FILE).get('name') or folder.name))
+
+    def _register(self, folder, name):
+        repos = space_repos(load_toml(folder / SPACE_FILE))
+        mcp = folder / '.mcp.json'
+        if mcp.exists():
+            step('.mcp.json kept as it is')
+        else:
+            write_settings(mcp, memory_server_config(name))
+            step(f'.mcp.json: {MEMORY_SERVER} limited to project {name}')
+        settings_path = folder / '.claude' / 'settings.json'
+        try:
+            existing = read_settings(settings_path)
+        except ValueError:
+            raise DevkitError(f'{settings_path} is not valid JSON; fix it and run: devkit space sync {name}') from None
+        write_settings(settings_path, space_settings(existing, repos, REPOS_ROOT, Path.home()))
+        step(f'.claude/settings.json: devkit rules, {len(repos)} repo folder(s), {MEMORY_SERVER} enabled')
+        for skill in SPACE_SKILLS:
+            link, target = folder / '.claude' / 'skills' / skill, REPO_ROOT / 'skills' / skill
+            if link.is_symlink() and link.resolve() == target.resolve():
+                continue
+            if link.exists() or link.is_symlink():
+                step(f'warning: {link} exists and is not a link to {target}; left alone')
+                continue
+            link.parent.mkdir(parents=True, exist_ok=True)
+            link.symlink_to(target)
+            step(f'skill {skill} linked')
+        self._register_memory(folder, name)
+
+    def _register_memory(self, folder, name):
+        command = shutil.which(MEMORY_SERVER) or str(Path('~/.local/bin').expanduser() / MEMORY_SERVER)
+        if not Path(command).exists():
+            step(f'warning: {MEMORY_SERVER} is not installed; run `{MEMORY_INSTALL}`, '
+                 f'then: devkit space sync {name}')
+            return
+        result = subprocess.run([command, 'project', 'add', name, str(folder)], capture_output=True, text=True)
+        output = (result.stdout + result.stderr).strip()
+        if result.returncode == 0:
+            step(f'Basic Memory project {name} added for {folder}')
+        elif 'exist' in output.lower():
+            step(f'Basic Memory already has a project named {name}; if it is not {folder}, run '
+                 f'`{MEMORY_SERVER} project remove {name}` and: devkit space sync {name}')
+        else:
+            step(f'warning: Basic Memory did not add project {name}: {(output.splitlines() or ["no output"])[-1]}')
+
+    def _github_key(self):
+        try:
+            key = load_toml(SERVER_CONFIG).get('ssh', {}).get('github_key')
+        except (DevkitError, tomllib.TOMLDecodeError):
+            return None
+        path = Path(key).expanduser() if key else None
+        return path if path and path.is_file() else None
+
+    def _identity(self, folder):
+        have = [
+            subprocess.run(['git', 'config', key], cwd=folder, capture_output=True, text=True).stdout.strip()
+            for key in ('user.name', 'user.email')
+        ]
+        return [] if all(have) else ['-c', 'user.name=devkit', '-c', 'user.email=devkit@localhost']
+
+    def _git(self, arguments, cwd=None, ssh_key=None):
+        env = {**os.environ, 'GIT_SSH_COMMAND': git_ssh_command(ssh_key)} if ssh_key else None
+        result = subprocess.run(['git', *arguments], cwd=cwd, capture_output=True, text=True, env=env)
+        if result.returncode != 0:
+            raise DevkitError(f"git {arguments[0]} failed: {result.stderr.strip()[-300:]}")
+        return result.stdout
+
+
+class Lead:
+
+    def serve(self, argument):
+        spaces = Spaces()
+        folder = spaces._folder(argument)
+        name = spaces._name(folder)
+        claude = shutil.which('claude') or str(Path('~/.local/bin/claude').expanduser())
+        if not Path(claude).exists():
+            raise DevkitError('Claude Code is not installed here')
+        if not shutil.which('script'):
+            raise DevkitError('the `script` command (util-linux) is missing; the lead runs inside it')
+        argv = lead_command(claude, name)
+        mode = self._mode(name)
+        if mode:
+            step(f'the lead for {name} is already installed ({mode}); restarting it')
+            self._restart(name, folder, argv, mode)
+            return 0
+        url = self._first_run(name, folder, argv)
+        mode = self._service_mode()
+        if mode == 'systemd':
+            self._install_systemd(name, folder, argv)
+        else:
+            self._install_cron(name, folder, argv)
+        print(f'\nlead for {name} serving from {folder} ({mode})')
+        print(f'  chat     {url or "claude.ai/code or the Claude app: the session named " + name}')
+        print(f'  status   devkit lead status {name}')
+        print(f'  stop     devkit lead stop {name}')
+        return 0
+
+    def status(self, argument=None):
+        if argument:
+            spaces = Spaces()
+            names = [spaces._name(spaces._folder(argument))]
+        else:
+            names = sorted(self._installed())
+        if not names:
+            print('no leads installed; start one with: devkit lead serve <space>')
+            return 0
+        for name in names:
+            print(f'{name}: {self.state(name)}')
+            for line in self._log_lines(name):
+                print(f'    {line[:160]}')
+        return 0
+
+    def stop(self, argument):
+        spaces = Spaces()
+        name = spaces._name(spaces._folder(argument))
+        mode = self._mode(name)
+        if mode is None:
+            print(f'no lead installed for {name}')
+            return 0
+        if mode == 'systemd':
+            self._systemctl('disable', '--now', self._unit(name))
+            self._unit_path(name).unlink(missing_ok=True)
+            self._systemctl('daemon-reload')
+        else:
+            self._write_crontab(without_cron_line(self._crontab(), name))
+            self._kill_cron_lead(name)
+        print(f'lead for {name} stopped and disabled; its chats come back with: devkit lead serve {name}')
+        return 0
+
+    def state(self, name):
+        mode = self._mode(name)
+        if mode == 'systemd':
+            active = subprocess.run(
+                ['systemctl', '--user', 'is-active', self._unit(name)], capture_output=True, text=True,
+            ).stdout.strip() or 'unknown'
+            return f'{"running" if active == "active" else active} (systemd)'
+        if mode == 'cron':
+            return f'{"running" if self._cron_pids(name) else "not running"} (cron)'
+        return '-'
+
+    def _first_run(self, name, folder, argv):
+        LEAD_LOG_DIR.mkdir(parents=True, exist_ok=True)
+        log = LEAD_LOG_DIR / f'lead-{name}-first-run.log'
+        log.unlink(missing_ok=True)
+        print(f'starting the Remote Control server in {folder} once, in this terminal.')
+        print('answer its prompts (trust this folder, enable Remote Control). devkit stops it once the')
+        print('session link appears; if it does not, quit it yourself once the server is up.\n')
+        time.sleep(2)
+        process = subprocess.Popen(in_terminal(argv, str(log)), cwd=folder)
+        url = None
+        try:
+            while process.poll() is None:
+                time.sleep(1)
+                url = find_session_url(log.read_text(errors='replace')) if log.exists() else None
+                if url:
+                    time.sleep(3)
+                    process.terminate()
+                    break
+            process.wait(timeout=20)
+        except KeyboardInterrupt:
+            pass
+        except subprocess.TimeoutExpired:
+            process.kill()
+        finally:
+            if process.poll() is None:
+                process.terminate()
+                with contextlib.suppress(subprocess.TimeoutExpired):
+                    process.wait(timeout=10)
+            if sys.stdin.isatty():
+                subprocess.run(['stty', 'sane'])
+        url = url or (find_session_url(log.read_text(errors='replace')) if log.exists() else None)
+        print()
+        if url:
+            step(f'server came up: {url}')
+            return url
+        answer = input('devkit saw no session link. Did the Remote Control server come up? [y/N] ')
+        if answer.strip().lower() not in ('y', 'yes'):
+            raise DevkitError(f'nothing installed; see {log}, fix what it says and run: devkit lead serve {name}')
+        return None
+
+    def _service_mode(self):
+        user = getpass.getuser()
+        if self._succeeds(['systemctl', '--user', 'show-environment']):
+            if not self._lingering(user) and self._succeeds(['sudo', '-n', 'true']):
+                self._succeeds(['sudo', '-n', 'loginctl', 'enable-linger', user])
+            if not self._lingering(user):
+                self._succeeds(['loginctl', 'enable-linger', '--no-ask-password', user])
+            if self._lingering(user):
+                return 'systemd'
+            step('lingering cannot be enabled without root here, so a systemd unit would stop at logout')
+        if shutil.which('crontab'):
+            return 'cron'
+        raise DevkitError('neither a lingering systemd user manager nor crontab is available to keep the lead running')
+
+    def _lingering(self, user):
+        result = subprocess.run(
+            ['loginctl', 'show-user', user, '-p', 'Linger', '--value'], capture_output=True, text=True,
+        )
+        return result.returncode == 0 and result.stdout.strip() == 'yes'
+
+    def _install_systemd(self, name, folder, argv):
+        script = shutil.which('script') or '/usr/bin/script'
+        write_file(self._unit_path(name), lead_unit(name, folder, argv, lead_path(Path.home()), script))
+        self._systemctl('daemon-reload')
+        self._systemctl('enable', '--now', self._unit(name))
+        step(f'installed and started {self._unit(name)} (Restart=always, lingering on)')
+
+    def _install_cron(self, name, folder, argv):
+        LEAD_LOG_DIR.mkdir(parents=True, exist_ok=True)
+        log = self._log_path(name)
+        line = cron_line(name, folder, argv, lead_path(Path.home()), log)
+        self._write_crontab(with_cron_line(self._crontab(), name, line))
+        self._start_cron_lead(name, folder, argv)
+        step(f'added an @reboot crontab entry and started the lead; log in {log}')
+
+    def _restart(self, name, folder, argv, mode):
+        if mode == 'systemd':
+            write_file(self._unit_path(name), lead_unit(
+                name, folder, argv, lead_path(Path.home()), shutil.which('script') or '/usr/bin/script',
+            ))
+            self._systemctl('daemon-reload')
+            self._systemctl('restart', self._unit(name))
+        else:
+            self._kill_cron_lead(name)
+            line = cron_line(name, folder, argv, lead_path(Path.home()), self._log_path(name))
+            self._write_crontab(with_cron_line(self._crontab(), name, line))
+            self._start_cron_lead(name, folder, argv)
+        step(f'lead for {name}: {self.state(name)}')
+
+    def _start_cron_lead(self, name, folder, argv):
+        with open(self._log_path(name), 'a') as log:
+            subprocess.Popen(
+                ['bash', '-c', lead_loop(folder, argv, lead_path(Path.home())), lead_marker(name)],
+                cwd=folder, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT, start_new_session=True,
+            )
+
+    def _kill_cron_lead(self, name):
+        loops = self._cron_pids(name)
+        family, pending = [], list(loops)
+        while pending:
+            children = subprocess.run(['pgrep', '-P', str(pending.pop())], capture_output=True, text=True).stdout
+            found = [int(pid) for pid in children.split() if pid.isdigit()]
+            family.extend(found)
+            pending.extend(found)
+        for pid in loops + family:
+            with contextlib.suppress(ProcessLookupError, PermissionError):
+                os.kill(pid, signal.SIGTERM)
+
+    def _cron_pids(self, name):
+        result = subprocess.run(['pgrep', '-f', f'{re.escape(lead_marker(name))}$'], capture_output=True, text=True)
+        return [int(pid) for pid in result.stdout.split() if pid.isdigit()]
+
+    def _mode(self, name):
+        if self._unit_path(name).is_file():
+            return 'systemd'
+        if shutil.which('crontab') and has_cron_line(self._crontab(), name):
+            return 'cron'
+        return None
+
+    def _installed(self):
+        names = {
+            path.name[len(LEAD_PREFIX):-len('.service')]
+            for path in LEAD_UNIT_DIR.glob(f'{LEAD_PREFIX}*.service')
+        } if LEAD_UNIT_DIR.is_dir() else set()
+        if shutil.which('crontab'):
+            names.update(re.findall(rf' {re.escape(LEAD_PREFIX)}([a-z0-9-]+) >>', self._crontab()))
+        return names
+
+    def _log_lines(self, name):
+        if self._mode(name) == 'systemd':
+            result = subprocess.run(
+                ['journalctl', '--user', '-u', self._unit(name), '-n', '40', '--no-pager', '-o', 'cat'],
+                capture_output=True, text=True,
+            )
+            return last_lines(result.stdout)
+        path = self._log_path(name)
+        return last_lines(path.read_text(errors='replace')[-20000:]) if path.is_file() else []
+
+    def _crontab(self):
+        result = subprocess.run(['crontab', '-l'], capture_output=True, text=True)
+        return result.stdout if result.returncode == 0 else ''
+
+    def _write_crontab(self, text):
+        result = subprocess.run(['crontab', '-'], input=text, capture_output=True, text=True)
+        if result.returncode != 0:
+            raise DevkitError(f'crontab refused the change: {result.stderr.strip()}')
+
+    def _systemctl(self, *arguments):
+        result = subprocess.run(['systemctl', '--user', *arguments], capture_output=True, text=True)
+        if result.returncode != 0:
+            raise DevkitError(f"systemctl --user {' '.join(arguments)}: {result.stderr.strip()}")
+
+    def _succeeds(self, argv):
+        try:
+            return subprocess.run(argv, capture_output=True).returncode == 0
+        except OSError:
+            return False
+
+    def _unit(self, name):
+        return f'{LEAD_PREFIX}{name}.service'
+
+    def _unit_path(self, name):
+        return LEAD_UNIT_DIR / self._unit(name)
+
+    def _log_path(self, name):
+        return LEAD_LOG_DIR / f'lead-{name}.log'
+
+
+class Host:
+
+    def __init__(self, kit):
+        self.kit = kit
+
+    def _find(self):
+        found = [c for c in self.kit.proxmox.named(HOST_NAME) if not c.get('template')]
+        return found[0] if found else None
+
+    def _require(self):
+        container = self._find()
+        if container is None:
+            raise DevkitError(f'there is no {HOST_NAME}; make it with: devkit host create')
+        return container
+
+    def create(self, memory_mb=None, cores=None):
+        kit = self.kit
+        if self._find():
+            raise DevkitError(f'{HOST_NAME} already exists; open it with: devkit host ssh')
+        size = host_size(kit.server, memory_mb, cores)
+        kit._require_memory(size)
+        template, template_name = choose_template(kit.proxmox.containers(), None, kit.server['proxmox'].get('template'))
+        if template is None:
+            raise DevkitError('no template on the server yet; build one with: devkit template build')
+        started = time.time()
+        with clone_lock():
+            vmid = kit.proxmox.next_id()
+            step(f'cloning {template_name} into container {vmid} as {HOST_NAME}')
+            kit.proxmox.clone(template, vmid, HOST_NAME, kit.server['proxmox']['pool'], 'devkit host')
+        try:
+            kit._apply_network(vmid)
+            kit.proxmox.set_config(vmid, onboot=1, **size)
+            kit.proxmox.start(vmid)
+            remote = kit.remote(vmid)
+            remote.wait()
+            kit._authorize_keys(remote)
+            kit._share_host_key(remote)
+            github_public_key = self._install(remote)
+        except BaseException:
+            step(f'host create failed, removing the half-made {HOST_NAME}')
+            kit._remove(vmid)
+            raise
+        address = remote.target.split('@')[1]
+        print(f"\n{HOST_NAME} ready in {time.time() - started:.0f}s at {address} "
+              f"({size['memory']} MB, {size['cores']} cores, starts with the server)")
+        print('\nleft for you, in order:')
+        print(f'  1. add this key to GitHub (Settings → SSH keys, or a deploy key per repo):\n       {github_public_key}')
+        print('  2. devkit host ssh')
+        print('  3. claude auth login      the full claude.ai login Remote Control needs; '
+              'the setup token cannot open it')
+        print('  4. devkit space new <name>      or: devkit space new <name> --from <git url>')
+        print('  5. devkit lead serve <name>')
+        print('\nfrom then on, drive devkit from the host only: move any automation that creates environments there too')
+        return 0
+
+    def _install(self, remote):
+        kit = self.kit
+        step('copying devkit to ~/devkit')
+        pack = subprocess.Popen(
+            ['tar', '-C', str(REPO_ROOT), '--exclude=__pycache__', '-cf', '-', '.'],
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+        )
+        unpack = subprocess.run(
+            remote.command('mkdir -p ~/devkit && tar -C ~/devkit -xf -'), stdin=pack.stdout, capture_output=True, text=True,
+        )
+        pack.wait()
+        if unpack.returncode != 0:
+            raise DevkitError(f'copying devkit failed: {unpack.stderr.strip()[-200:]}')
+        files, copied = self._host_files()
+        for remote_path, text in files:
+            remote.run(f'umask 077; mkdir -p "$(dirname {shell_path(remote_path)})"; cat > {shell_path(remote_path)}',
+                       stdin=text)
+        step(f"server config copied with its paths pointing at the host's own files")
+        step(f"secrets copied: {', '.join(copied) or 'none'} (nothing else from {kit.server['secrets']['file']})")
+        key = HOST_PATHS['github_key']
+        github_public_key = remote.run(
+            f'[ -f {shell_path(key)} ] || ssh-keygen -q -t ed25519 -N "" -C {HOST_NAME} -f {shell_path(key)}; '
+            f'cat {shell_path(key + ".pub")}'
+        ).strip()
+        step(f'made a GitHub key for the host: {key}')
+        if kit.server.get('claude', {}).get('mirror', True):
+            step('mirroring the Claude setup')
+            kit._mirror_claude(remote)
+            remote.run(remove_files_script([f'~/.claude/skills/{skill.name}' for skill in (REPO_ROOT / 'skills').iterdir()]))
+        step('installing Basic Memory')
+        remote.stream(f'{HOST_PATH_ENV}; {MEMORY_INSTALL} -q && {MEMORY_SERVER} --version',
+                      label='installing Basic Memory')
+        step('running devkit setup on the host')
+        remote.stream(f'{HOST_PATH_ENV}; python3 ~/devkit/devkit.py setup || true', label='devkit setup')
+        return github_public_key
+
+    def _host_files(self):
+        kit = self.kit
+        ssh = kit.server['ssh']
+        files = [(HOST_PATHS['config'], host_server_config(SERVER_CONFIG.read_text(), kit.server))]
+        key = Path(ssh['key']).expanduser()
+        files.append((HOST_PATHS['key'], key.read_text()))
+        if Path(str(key) + '.pub').is_file():
+            files.append((HOST_PATHS['key'] + '.pub', Path(str(key) + '.pub').read_text()))
+        host_key = Path(ssh['host_key']).expanduser() if ssh.get('host_key') else None
+        if host_key and host_key.is_file():
+            files.append((HOST_PATHS['host_key'], host_key.read_text()))
+        wanted = [kit.server['secrets']['proxmox_token_key'], kit.server['secrets'].get('claude_token_key')]
+        secrets, copied = host_secrets(kit.secrets_text, [key for key in wanted if key])
+        files.append((HOST_PATHS['secrets'], secrets))
+        return files, copied
+
+    def ssh(self):
+        container = self._require()
+        if container['status'] != 'running':
+            raise DevkitError(f'{HOST_NAME} is stopped; start it in Proxmox')
+        remote = self.kit.remote(container['vmid'])
+        return subprocess.run(remote.command(None, tty=sys.stdin.isatty())).returncode
+
+    def status(self):
+        container = self._require()
+        running = container['status'] == 'running'
+        print(f"{HOST_NAME} (container {container['vmid']})")
+        print(f"  state    {container['status']}")
+        if not running:
+            return 0
+        remote = self.kit.remote(container['vmid'])
+        print(f"  address  {remote.target.split('@')[1]}")
+        print(f"  memory   {container.get('mem', 0) / 2**20:.0f}/{container['maxmem'] / 2**20:.0f} MB")
+        print(f"  up       {format_age(container.get('uptime', 0))}")
+        result = subprocess.run(
+            remote.command(f'{HOST_PATH_ENV}; python3 ~/devkit/devkit.py space list'), capture_output=True, text=True,
+        )
+        print('  leads')
+        for line in (result.stdout.strip() or result.stderr.strip() or 'could not ask the host').splitlines():
+            print(f'    {line}')
+        return 0
+
+
 def positive(text):
     value = int(text)
     if value < 1:
@@ -1854,6 +2610,30 @@ def build_parser():
     stop.add_argument('name')
     start = commands.add_parser('start', help='start a stopped environment')
     start.add_argument('name')
+    host = commands.add_parser('host', help='a persistent container that runs devkit and the leads')
+    host_actions = host.add_subparsers(dest='host_action', required=True)
+    host_create = host_actions.add_parser('create', help=f'make {HOST_NAME}: only when this machine is not always on')
+    host_create.add_argument('--memory', type=positive, metavar='MB', help='memory for the host, overriding [host]')
+    host_create.add_argument('--cores', type=positive, help='CPU cores for the host, overriding [host]')
+    host_actions.add_parser('ssh', help='open a shell on the host')
+    host_actions.add_parser('status', help='address, state, memory, uptime and leads')
+    space = commands.add_parser('space', help="a project's brain: notes, decisions and space.toml, in a git repo")
+    space_actions = space.add_subparsers(dest='space_action', required=True)
+    space_new = space_actions.add_parser('new', help='make a space from the skeleton, or from an existing space repo')
+    space_new.add_argument('name')
+    space_new.add_argument('--dir', metavar='PATH', help=f'folder for the space; default {SPACES_ROOT}/<name>')
+    space_new.add_argument('--from', dest='source', metavar='GIT_URL', help='clone an existing space repo')
+    space_sync = space_actions.add_parser('sync', help=f'clone or fetch its repos into {REPOS_ROOT} and refresh settings')
+    space_sync.add_argument('space', help='a space name, or the path of its folder')
+    space_actions.add_parser('list', help='spaces and whether a lead runs for each')
+    lead = commands.add_parser('lead', help="a space's Claude session, served over Remote Control")
+    lead_actions = lead.add_subparsers(dest='lead_action', required=True)
+    lead_serve = lead_actions.add_parser('serve', help='run the lead once in this terminal, then as a service')
+    lead_serve.add_argument('space', help='a space name, or the path of its folder')
+    lead_status = lead_actions.add_parser('status', help='state and last log lines of each lead')
+    lead_status.add_argument('space', nargs='?')
+    lead_stop = lead_actions.add_parser('stop', help='stop a lead and keep it from starting again')
+    lead_stop.add_argument('space')
     return parser
 
 
@@ -1873,6 +2653,27 @@ def main(argv=None):
             if arguments.template_action == 'clean':
                 return devkit.template_clean()
             return devkit.template_build(base=arguments.base, fresh=arguments.fresh)
+        if arguments.command == 'space':
+            spaces = Spaces()
+            if arguments.space_action == 'new':
+                return spaces.new(arguments.name, arguments.dir, arguments.source)
+            if arguments.space_action == 'sync':
+                return spaces.sync(arguments.space)
+            return spaces.list()
+        if arguments.command == 'lead':
+            lead = Lead()
+            if arguments.lead_action == 'serve':
+                return lead.serve(arguments.space)
+            if arguments.lead_action == 'status':
+                return lead.status(arguments.space)
+            return lead.stop(arguments.space)
+        if arguments.command == 'host':
+            host = Host(Devkit(Path(arguments.project_dir).resolve(), need_project=False))
+            if arguments.host_action == 'create':
+                return host.create(arguments.memory, arguments.cores)
+            if arguments.host_action == 'ssh':
+                return host.ssh()
+            return host.status()
         devkit = Devkit(Path(arguments.project_dir).resolve())
         if arguments.command == 'create':
             devkit.create(arguments.name, arguments.branch, check=not arguments.no_check,

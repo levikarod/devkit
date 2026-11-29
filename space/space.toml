@@ -1,0 +1,3 @@
+name = "{name}"
+repos = []            # [{ name = "app", url = "git@github.com:owner/app.git" }]
+areas = []            # ["engineering", "gtm"]

@@ -787,3 +787,268 @@ class TestSharedHostKey(unittest.TestCase):
         self.assertIn('HostKey /etc/ssh/ssh_host_ed25519_key', script)
         self.assertIn('sshd_config.d', script)
         self.assertIn('restart ssh', script)
+
+
+class TestSpaceSkeleton(unittest.TestCase):
+
+    def render(self, devkit_path='~/devkit'):
+        return devkit.render_skeleton(devkit.SKELETON_DIR, 'acme', devkit_path)
+
+    def test_the_skeleton_has_the_brain_folders_and_the_space_file(self):
+        files = self.render()
+        for path in ('CLAUDE.md', 'space.toml', '.gitignore', 'areas/README.md', 'decisions/README.md',
+                     'product/README.md', 'journal/README.md', 'inbox/README.md'):
+            self.assertIn(path, files)
+
+    def test_the_name_is_filled_in_everywhere(self):
+        for path, text in self.render().items():
+            self.assertNotIn('{name}', text, path)
+        self.assertEqual(tomllib_loads(self.render()['space.toml']), {'name': 'acme', 'repos': [], 'areas': []})
+
+    def test_claude_md_imports_the_lead_rules_and_has_blank_sections(self):
+        text = self.render()['CLAUDE.md']
+        self.assertIn('@~/devkit/lead/RULES.md', text)
+        for heading in ('What the project is', 'Who it serves', 'Principles', 'What always needs a yes',
+                        'Repos and how to work on them', 'Areas'):
+            self.assertIn(f'## {heading}\n', text)
+
+    def test_a_devkit_checkout_elsewhere_is_imported_from_where_it_is(self):
+        self.assertIn('@/opt/devkit/lead/RULES.md', self.render('/opt/devkit')['CLAUDE.md'])
+
+    def test_every_note_already_has_the_permalink_basic_memory_would_add(self):
+        for path, text in self.render().items():
+            if path.endswith('.md'):
+                self.assertTrue(text.startswith('---\ntitle: '), path)
+                self.assertIn('\npermalink: acme/', text, path)
+
+    def test_the_skill_links_are_never_committed(self):
+        self.assertIn('.claude/skills/', self.render()['.gitignore'].splitlines())
+
+    def test_the_rules_and_the_skill_exist(self):
+        self.assertTrue((devkit.REPO_ROOT / 'lead' / 'RULES.md').is_file())
+        for skill in devkit.SPACE_SKILLS:
+            self.assertTrue((devkit.REPO_ROOT / 'skills' / skill / 'SKILL.md').is_file())
+
+
+def tomllib_loads(text):
+    import tomllib
+    return tomllib.loads(text)
+
+
+class TestSpaceConfig(unittest.TestCase):
+
+    def test_repos_need_a_name_and_a_url(self):
+        self.assertEqual(devkit.space_repos({'repos': [{'name': 'app', 'url': 'git@h:o/app.git'}]}),
+                         [{'name': 'app', 'url': 'git@h:o/app.git'}])
+        for bad in ([{'name': 'app'}], [{'url': 'u'}], ['app'], 'app',
+                    [{'name': '../x', 'url': 'u'}], [{'name': 'a', 'url': 'u'}, {'name': 'a', 'url': 'v'}]):
+            with self.assertRaises(devkit.DevkitError):
+                devkit.space_repos({'repos': bad})
+
+    def test_no_repos_is_fine(self):
+        self.assertEqual(devkit.space_repos({}), [])
+
+    def test_a_name_is_a_folder_under_the_spaces_root_and_a_path_is_a_path(self):
+        self.assertEqual(devkit.space_folder('acme'), devkit.SPACES_ROOT / 'acme')
+        self.assertEqual(devkit.space_folder('/srv/acme'), devkit.Path('/srv/acme'))
+        with self.assertRaises(devkit.DevkitError):
+            devkit.space_folder('Acme Co')
+
+
+class TestSpaceSettings(unittest.TestCase):
+
+    REPOS = [{'name': 'app', 'url': 'u'}]
+
+    def settings(self, existing=None):
+        return devkit.space_settings(existing, self.REPOS, devkit.Path('/home/dev/repos'), devkit.Path('/home/dev'))
+
+    def test_the_lead_gets_the_project_rules_plus_the_same_rules_for_each_repo(self):
+        allow = self.settings()['permissions']['allow']
+        for rule in devkit.permission_rules():
+            self.assertIn(rule, allow)
+        self.assertIn('Bash(devkit -C ~/repos/app create:*)', allow)
+        self.assertIn('Bash(devkit -C /home/dev/repos/app task:*)', allow)
+
+    def test_destroy_and_ship_still_ask(self):
+        rules = ' '.join(self.settings()['permissions']['allow'])
+        for command in ('destroy', 'ship', 'setup'):
+            self.assertNotIn(f' {command}:', rules)
+
+    def test_the_repos_are_readable_and_basic_memory_is_on(self):
+        settings = self.settings()
+        self.assertEqual(settings['permissions']['additionalDirectories'], ['/home/dev/repos/app'])
+        self.assertEqual(settings['env']['BASIC_MEMORY_SEMANTIC_SEARCH_ENABLED'], 'true')
+        self.assertEqual(settings['enabledMcpjsonServers'], ['basic-memory'])
+
+    def test_existing_settings_are_kept_and_nothing_doubles(self):
+        existing = {'model': 'opus', 'permissions': {'allow': ['Bash(make test)'], 'additionalDirectories': ['/old']}}
+        once = self.settings(existing)
+        twice = devkit.space_settings(once, self.REPOS, devkit.Path('/home/dev/repos'), devkit.Path('/home/dev'))
+        self.assertEqual(once, twice)
+        self.assertEqual(once['model'], 'opus')
+        self.assertIn('Bash(make test)', once['permissions']['allow'])
+        self.assertEqual(once['permissions']['additionalDirectories'], ['/home/dev/repos/app'])
+        self.assertEqual(existing['permissions']['allow'], ['Bash(make test)'])
+
+    def test_the_memory_server_is_limited_to_the_one_project(self):
+        server = devkit.memory_server_config('acme')['mcpServers']['basic-memory']
+        self.assertEqual(server, {'command': 'basic-memory', 'args': ['mcp', '--project', 'acme']})
+
+
+class TestSpacesStayOutOfEnvironments(unittest.TestCase):
+
+    def test_the_brain_skill_is_never_mirrored(self):
+        command = devkit.mirror_pack_command(devkit.Path('/home/me/.claude'), ['skills', 'settings.json'])
+        self.assertIn('--exclude=skills/keeping-the-brain', command)
+        self.assertLess(command.index('--exclude=skills/keeping-the-brain'), command.index('-chf'))
+
+    def test_setup_never_links_the_brain_skill_machine_wide(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as home:
+            with mock.patch.object(devkit, 'CLAUDE_HOME', devkit.Path(home)):
+                setup = devkit.Setup.__new__(devkit.Setup)
+                setup.pending = 0
+                with mock.patch('builtins.print'):
+                    setup.skills()
+            linked = {path.name for path in (devkit.Path(home) / 'skills').iterdir()}
+        self.assertNotIn('keeping-the-brain', linked)
+        self.assertIn('delegating-to-devkit-workers', linked)
+
+
+class TestLeadService(unittest.TestCase):
+
+    ARGV = devkit.lead_command('/home/dev/.local/bin/claude', 'acme')
+    PATH = devkit.lead_path('/home/dev')
+
+    def test_every_chat_shares_the_space_folder_and_asks_before_acting(self):
+        self.assertEqual(self.ARGV[1:5], ['remote-control', '--spawn', 'same-dir', '--permission-mode'])
+        self.assertEqual(self.ARGV[5], 'default')
+        self.assertNotIn('--no-create-session-in-dir', self.ARGV)
+        self.assertNotIn('worktree', self.ARGV)
+
+    def test_the_unit_runs_in_the_space_and_comes_back_after_it_exits(self):
+        unit = devkit.lead_unit('acme', devkit.Path('/home/dev/spaces/acme'), self.ARGV, self.PATH)
+        self.assertIn('WorkingDirectory=/home/dev/spaces/acme\n', unit)
+        self.assertIn('Environment=PATH=/home/dev/.local/bin:', unit)
+        self.assertIn('Restart=always\n', unit)
+        self.assertIn("ExecStart=/usr/bin/script -qfec '/home/dev/.local/bin/claude remote-control", unit)
+        self.assertIn('WantedBy=default.target', unit)
+
+    def test_percent_and_dollar_reach_the_command_unchanged(self):
+        unit = devkit.lead_unit('acme', devkit.Path('/s'), ['/bin/claude', 'a%b$c'], self.PATH)
+        self.assertIn('a%%b$$c', unit)
+
+    def test_the_cron_entry_starts_at_boot_with_its_own_path_and_restarts(self):
+        line = devkit.cron_line('acme', devkit.Path('/home/dev/spaces/acme'), self.ARGV, self.PATH, '/tmp/l.log')
+        self.assertTrue(line.startswith('@reboot setsid bash -c '))
+        self.assertIn('export PATH=/home/dev/.local/bin:', line)
+        self.assertIn('while true; do script -qfec', line)
+        self.assertTrue(line.endswith(' devkit-lead@acme >> /tmp/l.log 2>&1'))
+        self.assertNotIn('%', line)
+
+    def test_cron_entries_are_replaced_and_removed_per_space_only(self):
+        other = devkit.cron_line('acme2', devkit.Path('/s2'), self.ARGV, self.PATH, '/l2')
+        crontab = '0 * * * * backup\n' + other + '\n'
+        mine = devkit.cron_line('acme', devkit.Path('/s'), self.ARGV, self.PATH, '/l')
+        added = devkit.with_cron_line(devkit.with_cron_line(crontab, 'acme', mine), 'acme', mine)
+        self.assertEqual(added.count('devkit-lead@acme >>'), 1)
+        self.assertTrue(devkit.has_cron_line(added, 'acme'))
+        self.assertEqual(devkit.without_cron_line(added, 'acme'), crontab)
+        self.assertFalse(devkit.has_cron_line(crontab, 'acme'))
+
+    def test_the_session_link_is_found_through_terminal_codes(self):
+        log = ('\x1b[1mRemote Control\x1b[0m open claude.ai/code\r\n'
+               'Continue at \x1b[4mhttps://claude.ai/code/session_01Ab?env=x\x1b[0m.\r\n')
+        self.assertEqual(devkit.find_session_url(log), 'https://claude.ai/code/session_01Ab?env=x')
+
+    def test_a_bare_product_link_is_not_a_session_link(self):
+        self.assertIsNone(devkit.find_session_url('connect from https://claude.ai/code or the app'))
+
+    def test_log_lines_are_plain_and_recent(self):
+        text = 'one\r\n\x1b[2Ktwo\n\n' + ''.join(f'line {n}\n' for n in range(10))
+        self.assertEqual(devkit.last_lines(text, 3), ['line 7', 'line 8', 'line 9'])
+
+
+class TestHost(unittest.TestCase):
+
+    CONFIG = '''[proxmox]
+host = "pve"
+
+[ssh]
+user = "dev"
+key = "/home/me/.ssh/devkit_ed25519"   # reaches environments
+github_key = "/home/me/.ssh/id_ed25519"
+host_key = "~/.config/devkit/host_ed25519"
+
+[secrets]
+file = "/home/me/app/.env"
+proxmox_token_key = "PVEAPIToken"
+'''
+
+    def host_config(self):
+        import tomllib
+        text = devkit.host_server_config(self.CONFIG, tomllib.loads(self.CONFIG))
+        return text, tomllib.loads(text)
+
+    def test_the_host_config_points_at_the_hosts_own_files(self):
+        _, config = self.host_config()
+        self.assertEqual(config['ssh']['key'], '~/.ssh/devkit_ed25519')
+        self.assertEqual(config['ssh']['github_key'], '~/.ssh/github_ed25519')
+        self.assertEqual(config['ssh']['host_key'], '~/.config/devkit/host_ed25519')
+        self.assertEqual(config['secrets']['file'], '~/.config/devkit/secrets.env')
+        self.assertNotIn('authorize', config['ssh'])
+
+    def test_everything_else_in_the_config_is_kept(self):
+        text, config = self.host_config()
+        self.assertEqual(config['proxmox'], {'host': 'pve'})
+        self.assertEqual(config['ssh']['user'], 'dev')
+        self.assertEqual(config['secrets']['proxmox_token_key'], 'PVEAPIToken')
+        self.assertNotIn('/home/me', text)
+
+    def test_a_value_is_added_to_its_section_or_the_section_is_added(self):
+        import tomllib
+        text = devkit.set_toml_value('[a]\nx = 1\n\n[b]\ny = 2\n', 'a', 'z', 'v')
+        self.assertEqual(tomllib.loads(text), {'a': {'x': 1, 'z': 'v'}, 'b': {'y': 2}})
+        text = devkit.set_toml_value('[a]\nx = 1\n', 'c', 'k', 'v')
+        self.assertEqual(tomllib.loads(text), {'a': {'x': 1}, 'c': {'k': 'v'}})
+
+    def test_only_the_proxmox_and_claude_tokens_reach_the_host(self):
+        text = 'PVEAPIToken=tok\nDB_PASSWORD=pw\nCLAUDE_CODE_OAUTH_TOKEN=c\n# note\nPOSTHOG=k\n'
+        kept, copied = devkit.host_secrets(text, ['PVEAPIToken', 'CLAUDE_CODE_OAUTH_TOKEN'])
+        self.assertEqual(kept, 'PVEAPIToken=tok\nCLAUDE_CODE_OAUTH_TOKEN=c\n')
+        self.assertEqual(copied, ['PVEAPIToken', 'CLAUDE_CODE_OAUTH_TOKEN'])
+
+    def test_the_host_size_defaults_and_overrides(self):
+        self.assertEqual(devkit.host_size({}), {'memory': 2048, 'cores': 2})
+        self.assertEqual(devkit.host_size({'host': {'memory_mb': 4096}}), {'memory': 4096, 'cores': 2})
+        self.assertEqual(devkit.host_size({'host': {'memory_mb': 4096}}, 1024, 1), {'memory': 1024, 'cores': 1})
+
+    def test_the_host_is_never_counted_or_destroyed_as_an_environment(self):
+        self.assertFalse(devkit.HOST_NAME.startswith(devkit.ENV_PREFIX))
+        containers = [{'vmid': 1, 'name': devkit.HOST_NAME, 'status': 'running'}]
+        fake = devkit.Proxmox.__new__(devkit.Proxmox)
+        with mock.patch.object(devkit.Proxmox, 'containers', return_value=containers):
+            self.assertEqual(fake.environments(), [])
+
+
+class TestNewCommands(unittest.TestCase):
+
+    def test_existing_commands_are_unchanged_and_new_ones_sit_beside_them(self):
+        choices = devkit.build_parser()._subparsers._group_actions[0].choices
+        for command in ('setup', 'template', 'create', 'check', 'list', 'ssh', 'claude', 'task', 'report',
+                        'ship', 'code', 'destroy', 'stop', 'start', 'host', 'space', 'lead'):
+            self.assertIn(command, choices)
+
+    def test_space_and_lead_arguments(self):
+        parser = devkit.build_parser()
+        parsed = parser.parse_args(['space', 'new', 'acme', '--from', 'git@h:o/acme-space.git'])
+        self.assertEqual((parsed.name, parsed.source, parsed.dir), ('acme', 'git@h:o/acme-space.git', None))
+        self.assertEqual(parser.parse_args(['lead', 'status']).space, None)
+        self.assertEqual(parser.parse_args(['host', 'create', '--memory', '4096']).memory, 4096)
+
+
+class TestMemoryInstall(unittest.TestCase):
+
+    def test_basic_memory_gets_the_python_it_needs(self):
+        self.assertIn('--python 3.12', devkit.MEMORY_INSTALL)
+        self.assertIn('"basic-memory[semantic]"', devkit.MEMORY_INSTALL)
