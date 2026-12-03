@@ -33,6 +33,7 @@ devkit create <name> --no-check               # skip that comparison when the ta
 devkit create <name> --memory 8192            # a bigger environment, for heavy or long tests (several workers, scraping)
 devkit task <name> "<brief>"                  # blocks until the worker reports
 devkit task <name> --continue "<follow-up>"   # same worker session, keeps its context
+devkit task <name> --model opus "<brief>"     # this worker on another model; see Choosing the model
 devkit report <name>                          # the last worker's report again, any time
 devkit ssh <name> -- <command>                # one command, run in the project folder
 devkit destroy <name> -y                      # refuses if work inside would be lost
@@ -51,6 +52,21 @@ Run `devkit --help` for the rest (`stop`, `start`, `check`, `code`).
 **Names:** short, lowercase, dashes, describing the task (`fix-order-net`). The name is also the branch unless you pass one. `destroy` leaves no branch behind, here or on the remote.
 
 **The report ends with a footer:** `[worker <id> finished: N turns, Ns]`. `failed` there, or "ended without a report", means the worker did not complete: read `~/.devkit-runs/<id>/errors` inside with `devkit ssh`.
+
+## Choosing the model
+
+Each worker is a full Claude session and spends the user's plan. Workers run on the server's default model (`[worker] claude_args` in `~/.config/devkit/config.toml`; when no model is named there, the model of this machine's Claude settings, which may be the most expensive one). Pick per task with `--model`:
+
+| Task | Model |
+|---|---|
+| Well specified: run a suite, a rewrite or fix whose cause is known, mechanical changes, a report from named files | the default, or `--model sonnet` |
+| Open ended: debugging with no known cause, design choices, a change across many files where a wrong turn costs a full rerun | `--model opus` |
+
+- Do not go above Opus for a worker unless the user asks.
+- A cheaper worker pays off only with a brief that carries the research. Put what is known in the brief, so the worker spends its turns on the work, not on rediscovery.
+- `--continue` without `--model` returns to the default; pass `--model` again to keep the same one.
+- When a worker fails or returns thin work, improve the brief first. Move up a model only when the brief was already complete.
+- Tell the user which model each worker ran on when you report.
 
 ## Writing the brief
 
@@ -105,4 +121,5 @@ Then tell the user: what each worker found or did, which parts you verified your
 | Destroying to tidy up before the user has looked | the review is gone |
 | Starting a second task while one is running | devkit refuses; use `report --wait`, or `--continue` afterwards |
 | Creating an environment, unasked, for a two-minute read-only question | about a minute of setup for nothing |
+| Running every worker on the most capable model | the plan limit is spent before the work is done |
 | Assuming the worker saw this machine's unpushed commits | findings about code the user is no longer running |

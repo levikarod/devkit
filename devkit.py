@@ -240,6 +240,19 @@ def parse_worker_output(text):
     return None
 
 
+def with_model(claude_args, model):
+    """The worker's flags with `--model` set to `model`, replacing any default already there."""
+    args, skip = [], False
+    for part in claude_args:
+        if skip:
+            skip = False
+        elif part == '--model':
+            skip = True
+        elif not part.startswith('--model='):
+            args.append(part)
+    return args + ['--model', model]
+
+
 def worker_script(workdir, run_id, claude_args, resume=None, timeout=None):
     run = f'{RUNS_DIR}/{run_id}'
     resume_args = f'--resume {shlex.quote(resume)} ' if resume else ''
@@ -1019,7 +1032,7 @@ git log --oneline -1
         result = parse_worker_output('\n'.join(lines[2:])) if state != 'running' else None
         return run_id, state, result
 
-    def task(self, name, prompt, resume=False, detach=False):
+    def task(self, name, prompt, resume=False, detach=False, model=None):
         container = self.proxmox.find(validate_name(name))
         if container['status'] != 'running':
             raise DevkitError(f"'{name}' is stopped; start it first")
@@ -1035,6 +1048,8 @@ git log --oneline -1
         new_id = time.strftime('%Y%m%d-%H%M%S')
         worker = self.server.get('worker', {})
         args = worker.get('claude_args', list(WORKER_ARGS))
+        if model:
+            args = with_model(args, model)
         timeout = worker.get('timeout_seconds', WORKER_TIMEOUT)
         remote.run(worker_script(self.workdir, new_id, args, resume=session, timeout=timeout), stdin=prompt)
         if detach:
@@ -2592,6 +2607,8 @@ def build_parser():
     task.add_argument('prompt', help="the task; '-' reads it from standard input")
     task.add_argument('--continue', dest='resume', action='store_true', help="continue the last worker's session")
     task.add_argument('--detach', action='store_true', help='return at once; collect with report')
+    task.add_argument('--model', help='the model for this worker (sonnet, opus, or a model id); '
+                                      'default: the one in [worker] claude_args, else the mirrored Claude setting')
     report = commands.add_parser('report', help="print the last worker's report")
     report.add_argument('name')
     report.add_argument('--wait', action='store_true', help='block until the worker finishes')
@@ -2690,7 +2707,8 @@ def main(argv=None):
             prompt = sys.stdin.read() if arguments.prompt == '-' else arguments.prompt
             if not prompt.strip():
                 raise DevkitError('the task is empty')
-            return devkit.task(arguments.name, prompt, resume=arguments.resume, detach=arguments.detach)
+            return devkit.task(arguments.name, prompt, resume=arguments.resume, detach=arguments.detach,
+                               model=arguments.model)
         elif arguments.command == 'report':
             return devkit.report(arguments.name, wait=arguments.wait, as_json=arguments.as_json)
         elif arguments.command == 'ship':

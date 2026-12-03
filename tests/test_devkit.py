@@ -279,6 +279,18 @@ class TestWorkers(unittest.TestCase):
         self.assertIn('< ~/.devkit-runs/r1/prompt', script)
         self.assertIn('setsid nohup', script)
 
+    def test_a_task_can_name_its_own_model(self):
+        self.assertEqual(
+            devkit.with_model(['--permission-mode', 'auto'], 'opus'), ['--permission-mode', 'auto', '--model', 'opus']
+        )
+
+    def test_a_task_model_replaces_the_default_one(self):
+        self.assertEqual(
+            devkit.with_model(['--permission-mode', 'auto', '--model', 'sonnet'], 'opus'),
+            ['--permission-mode', 'auto', '--model', 'opus'],
+        )
+        self.assertEqual(devkit.with_model(['--model=sonnet', '--verbose'], 'opus'), ['--verbose', '--model', 'opus'])
+
     def test_a_follow_up_resumes_the_previous_session(self):
         script = devkit.worker_script('/home/dev/app', 'r2', [], resume='abc-123')
         self.assertIn('--resume abc-123', script)
