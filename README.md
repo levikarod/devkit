@@ -48,6 +48,7 @@ devkit claude fix-orders -- -p "summarise the last commit"
 devkit task fix-orders "<brief>"    # hand a task to a Claude worker inside; prints its report
 devkit task fix-orders --continue "<follow-up>"   # same worker session
 devkit task fix-orders --detach "<brief>"         # return at once
+devkit task fix-orders --model opus "<brief>"    # this worker on another model
 devkit report fix-orders --wait     # collect a detached or interrupted worker
 devkit report fix-orders --json     # state and report for scripts: none, running, finished, failed, timeout, stopped
 devkit ship fix-orders -m "fix: ..." # commit everything inside and push its branch
@@ -95,6 +96,7 @@ If a step fails, the half-made environment is removed.
 - The worker runs detached: if the connection drops it keeps going, and `devkit report <name> --wait` collects it.
 - One worker at a time per environment. `--continue` sends a follow-up to the same session, also after `stop` and `start`.
 - A worker is stopped after one hour; change it with `[worker] timeout_seconds` in the server config.
+- Workers run on the model named in `[worker] claude_args` (`"--model", "sonnet"`), or on the mirrored Claude setting when none is named. `devkit task <name> --model <model>` overrides it for one task; a `--continue` without `--model` goes back to the default.
 - Workers cannot ask permission questions. They run with `--permission-mode auto`; change it with `[worker] claude_args` in the server config.
 - A Claude session on this machine coordinates workers through the `delegating-to-devkit-workers` skill.
 
@@ -300,7 +302,7 @@ mirror = true                       # default; false keeps this machine's Claude
 remote_control = false              # default; only useful once an environment has a full claude.ai login
 
 [worker]
-claude_args = ["--permission-mode", "auto"]   # default flags for `devkit task` workers
+claude_args = ["--permission-mode", "auto"]   # default flags for `devkit task` workers; add "--model", "sonnet" for a default model
 timeout_seconds = 3600                         # a worker is stopped after this long
 
 [host]                              # optional; size of devkit-host, made by `devkit host create`
